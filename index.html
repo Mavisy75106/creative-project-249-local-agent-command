@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+<title>Muse Glimmer — Local Agent Command Center</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a0f;color:#c0c0d0;font-family:'Courier New',monospace;overflow:hidden;height:100vh;display:flex;flex-direction:column}
+#hud{display:flex;justify-content:space-between;align-items:center;padding:8px 16px;background:#0d0d14;border-bottom:1px solid #1a1a2e;min-height:44px;flex-shrink:0}
+#hud h1{font-size:14px;color:#7eb8ff;letter-spacing:2px}
+#stats{display:flex;gap:16px;font-size:11px;color:#666}
+.stat{display:flex;align-items:center;gap:4px}
+.stat-val{color:#4ae}
+#nav{display:flex;gap:4px;padding:8px 16px;background:#0a0a12;border-bottom:1px solid #151530;flex-shrink:0}
+#nav button{background:#111120;color:#8888aa;border:1px solid #222240;padding:6px 12px;font-size:11px;font-family:inherit;cursor:pointer;border-radius:4px;transition:all .3s}
+#nav button:hover{background:#1a1a30;color:#aaaacc}
+#nav button.active{background:#1a2040;color:#7eb8ff;border-color:#4a6aff;box-shadow:0 0 8px #4a6aff33}
+#canvas-wrap{flex:1;position:relative;overflow:hidden}
+canvas{display:block;width:100%;height:100%}
+#log{height:60px;padding:6px 16px;background:#08080e;border-top:1px solid #1a1a2e;font-size:10px;color:#444;overflow-y:auto;flex-shrink:0;letter-spacing:.5px}
+.log-line{margin:1px 0;animation:fadeIn .3s}
+.log-line.warn{color:#f84}
+.log-line.ok{color:#4d8}
+@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1}}
+#touch-hint{text-align:center;padding:20px;color:#333;font-size:12px;position:absolute;bottom:80px;left:0;right:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="hud">
+<h1>✦ MUSE GLIMMER COMMAND</h1>
+<div id="stats">
+<div class="stat">AGENT <span class="stat-val" id="s-agents">0</span></div>
+<div class="stat">TOOLS <span class="stat-val" id="s-tools">0</span></div>
+<div class="stat">LATENCY <span class="stat-val" id="s-lat">0</span>ms</div>
+<div class="stat">MEM <span class="stat-val" id="s-mem">0</span>MB</div>
+<div class="stat">PWR <span class="stat-val" id="s-pwr">0</span>W</div>
+</div>
+</div>
+<div id="nav">
+<button class="active" onclick="setMode(0)">① AGENT ORCHESTRATOR</button>
+<button onclick="setMode(1)">② EDGE COMPUTE</button>
+<button onclick="setMode(2)">③ SKILL TREE</button>
+<button onclick="setMode(3)">④ CLOUD vs EDGE</button>
+</div>
+<div id="canvas-wrap">
+<canvas id="c"></canvas>
+<div id="touch-hint">← Swipe to change mode →</div>
+</div>
+<div id="log"></div>
+
+<script>
+// Seeded PRNG (mulberry32)
+const SEED=20260811;let _s=SEED;
+function rng(){_s|=0;_s=_s+0x6D2B79F5|0;let t=Math.imul(_s^_s>>>15,1|_s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}
+function rngRange(a,b){return a+rng()*(b-a)}
+function rngInt(a,b){return Math.floor(rngRange(a,b+1))}
+function rngPick(a){return a[rngInt(0,a.length-1)]}
+
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+let W,H,dpr;
+function resize(){dpr=window.devicePixelRatio||1;W=canvas.clientWidth;H=canvas.clientHeight;canvas.width=W*dpr;canvas.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0)}
+resize();window.addEventListener('resize',resize);
+
+let mode=0;
+let logLines=[];
+function addLog(msg,type){logLines.unshift({msg,type,t:Date.now()});if(logLines.length>50)logLines.pop();renderLog()}
+function renderLog(){const el=document.getElementById('log');el.innerHTML=logLines.map(l=>`<div class="log-line ${l.type||''}">[${new Date(l.t).toLocaleTimeString()}] ${l.msg}</div>`).join('')}
+
+function setMode(m){
+  mode=m;_s=SEED+m*31;
+  document.querySelectorAll('#nav button').forEach((b,i)=>b.classList.toggle('active',i===m));
+  addLog(`Switched to mode ${m+1}: ${['AGENT ORCHESTRATOR','EDGE COMPUTE','SKILL TREE','CLOUD vs EDGE'][m]}`,mode===0?'ok':'');
+}
+
+// Touch swipe
+let tx=0;
+canvas.addEventListener('touchstart',e=>{tx=e.touches[0].clientX},{passive:true});
+canvas.addEventListener('touchend',e=>{
+  const dx=e.changedTouches[0].clientX-tx;
+  if(Math.abs(dx)>60){
+    if(dx>0)setMode(Math.max(0,mode-1));else setMode(Math.min(3,mode+1));
+  }
+},{passive:true});
+
+// ============ MODE 1: AGENT ORCHESTRATOR (Force-directed graph) ============
+const AGENTS=['Paperclip','Dopamine','Prime Agent','Needle2','Custom Skill','Memory Store','Browser Ctrl','File Manager','Home Auto','Code Agent','Voice Bot','Image Gen'];
+const TOOL_COLORS={'Paperclip':'#f84','Dopamine':'#4ae','Prime Agent':'#a8f','Needle2':'#fa4','Custom Skill':'#8f8','Memory Store':'#48f','Browser Ctrl':'#ff8','File Manager':'#8ff','Home Auto':'#f8a','Code Agent':'#8a8','Voice Bot':'#f48','Image Gen':'#4fa'};
+let graphNodes=[];
+let graphEdges=[];
+let graphParticles=[];
+function initGraph(){
+  graphNodes=AGENTS.map((name,i)=>({x:W/2+Math.cos(i/AGENTS.length*Math.PI*2)*80,y:H/2+Math.sin(i/AGENTS.length*Math.PI*2)*80,vx:0,vy:0,name,color:TOOL_COLORS[name]||'#888',active:rng()>.3,radius:12}));
+  graphEdges=[];
+  for(let i=0;i<graphNodes.length;i++){
+    const j=rngInt(0,graphNodes.length-1);
+    if(i!==j)graphEdges.push({from:i,to:j,weight:rng()*.8+.2});
+  }
+  graphParticles=graphEdges.map(e=>({edgeIdx:0,t:rng(),speed:rng()*.5+.3}));
+}
+
+function updateGraph(dt){
+  // Force-directed layout
+  for(let i=0;i<graphNodes.length;i++){
+    let fx=0,fy=0;
+    for(let j=0;j<graphNodes.length;j++){
+      if(i===j)continue;
+      let dx=graphNodes[i].x-graphNodes[j].x;
+      let dy=graphNodes[i].y-graphNodes[j].y;
+      let d=Math.sqrt(dx*dx+dy*dy)+1;
+      fx+=dx/d*0.5; // repulsion
+      fy+=dy/d*0.5;
+    }
+    // Gravity to center
+    fx+=(W/2-graphNodes[i].x)*0.002;
+    fy+=(H/2-graphNodes[i].y)*0.002;
+    graphNodes[i].vx+=fx*dt;
+    graphNodes[i].vy+=fy*dt;
+    graphNodes[i].vx*=0.95;
+    graphNodes[i].vy*=0.95;
+  }
+  // Edge springs
+  for(let e=0;e<graphEdges.length;e++){
+    const edge=graphEdges[e];
+    const a=graphNodes[edge.from],b=graphNodes[edge.to];
+    let dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy)+1;
+    let target=120;
+    let force=(d-target)*0.01;
+    let fx=dx/d*force,fy=dy/d*force;
+    a.vx+=fx;a.vy+=fy;b.vx-=fx;b.vy-=fy;
+  }
+  for(let i=0;i<graphNodes.length;i++){
+    graphNodes[i].x+=graphNodes[i].vx;
+    graphNodes[i].y+=graphNodes[i].vy;
+    graphNodes[i].x=Math.max(40,Math.min(W-40,graphNodes[i].x));
+    graphNodes[i].y=Math.max(40,Math.min(H-40,graphNodes[i].y));
+  }
+  // Update particles
+  for(let p=0;p<graphParticles.length;p++){
+    graphParticles[p].t+=graphParticles[p].speed*dt*0.001;
+    if(graphParticles[p].t>1)graphParticles[p].t-=1;
+  }
+}
+
+function drawGraph(){
+  // Background grid
+  ctx.strokeStyle='#111120';ctx.lineWidth=0.5;
+  for(let x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+  for(let y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+  
+  // Edges
+  for(let e=0;e<graphEdges.length;e++){
+    const edge=graphEdges[e];
+    const a=graphNodes[edge.from],b=graphNodes[edge.to];
+    const alpha=0.1+edge.weight*0.2;
+    ctx.strokeStyle=`rgba(100,150,255,${alpha})`;
+    ctx.lineWidth=edge.weight*2;
+    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+  }
+  
+  // Particles
+  for(let p=0;p<graphParticles.length;p++){
+    const edge=graphEdges[graphParticles[p].edgeIdx];
+    const a=graphNodes[edge.from],b=graphNodes[edge.to];
+    const t=graphParticles[p].t;
+    const px=a.x+(b.x-a.x)*t;
+    const py=a.y+(b.y-a.y)*t;
+    ctx.fillStyle='#7eb8ff';ctx.shadowColor='#7eb8ff';ctx.shadowBlur=10;
+    ctx.beginPath();ctx.arc(px,py,2,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;
+  }
+  
+  // Nodes
+  for(let i=0;i<graphNodes.length;i++){
+    const n=graphNodes[i];
+    // Glow
+    ctx.fillStyle=n.color+'33';ctx.beginPath();ctx.arc(n.x,n.y,n.radius+8,0,Math.PI*2);ctx.fill();
+    // Body
+    ctx.fillStyle=n.active?n.color:'#334';ctx.shadowColor=n.color;ctx.shadowBlur=n.active?12:0;
+    ctx.beginPath();ctx.arc(n.x,n.y,n.radius,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;
+    // Label
+    ctx.fillStyle=n.active?'#c0c0d0':'#555';ctx.font='9px Courier New';ctx.textAlign='center';
+    ctx.fillText(n.name,n.x,n.y-n.radius-6);
+  }
+}
+
+// ============ MODE 2: EDGE COMPUTE MONITOR ============
+let hwTime=0;
+function drawEdgeCompute(t){
+  hwTime=t*0.001;
+  const cx=W/2,cy=H/2;
+  
+  // Background
+  ctx.fillStyle='#080810';ctx.fillRect(0,0,W,H);
+  
+  // Title
+  ctx.fillStyle='#555';ctx.font='10px Courier New';ctx.textAlign='center';
+  ctx.fillText('EDGE COMPUTE MONITOR',cx,20);
+  
+  // Draw chip outline
+  const chipW=Math.min(W*0.6,400),chipH=Math.min(H*0.5,300);
+  const chipX=cx-chipW/2,chipY=cy-chipH/2+20;
+  
+  ctx.strokeStyle='#2a2a4a';ctx.lineWidth=2;
+  ctx.strokeRect(chipX,chipY,chipW,chipH);
+  
+  // NPU core zones
+  const zones=[
+    {label:'NPU CORE 0',x:chipW*0.1,y:chipH*0.1,w:chipW*0.3,h:chipH*0.3,color:'#f84'},
+    {label:'NPU CORE 1',x:chipW*0.5,y:chipH*0.1,w:chipW*0.3,h:chipH*0.3,color:'#4af'},
+    {label:'GPU SLICE',x:chipW*0.1,y:chipH*0.5,w:chipW*0.3,h:chipH*0.3,color:'#4fa'},
+    {label:'CPU CLUSTER',x:chipW*0.5,y:chipH*0.5,w:chipW*0.3,h:chipH*0.3,color:'#a8f'},
+  ];
+  
+  // Particles flowing between zones
+  for(let z=0;z<zones.length;z++){
+    const zone=zones[z];
+    const zx=chipX+zone.x,zy=chipY+zone.y;
+    const zw=zone.w,zh=zone.h;
+    
+    // Zone fill
+    ctx.fillStyle=zone.color+'11';
+    ctx.fillRect(zx+2,zy+2,zw-4,zh-4);
+    ctx.strokeStyle=zone.color+'44';
+    ctx.lineWidth=1;
+    ctx.strokeRect(zx+2,zy+2,zw-4,zh-4);
+    
+    // Label
+    ctx.fillStyle=zone.color;ctx.font='9px Courier New';ctx.textAlign='center';
+    ctx.fillText(zone.label,zx+zw/2,zy+zh/2);
+    
+    // Active particles in zone
+    if(rng()>.7){
+      const px=zx+2+rng()*(zw-4);
+      const py=zy+2+rng()*(zh-4);
+      ctx.fillStyle=zone.color+'88';
+      ctx.beginPath();ctx.arc(px,py,1.5,0,Math.PI*2);ctx.fill();
+    }
+    
+    // Activity bars
+    const actVal=rng()*.6+.2;
+    ctx.fillStyle=zone.color+'44';
+    ctx.fillRect(zx+4,zy+zh-20,zw-8,10);
+    ctx.fillStyle=zone.color;
+    ctx.fillRect(zx+4,zy+zh-20,(zw-8)*actVal,10);
+    
+    // Activity label
+    ctx.fillStyle='#888';ctx.font='8px Courier New';ctx.textAlign='left';
+    ctx.fillText(`${(actVal*100).toFixed(0)}%`,zx+6,zy+zh-8);
+  }
+  
+  // Flow lines between zones (weight data transfer)
+  const flowPairs=[[0,1],[1,3],[0,2],[2,3],[0,3]];
+  flowPairs.forEach(([a,b],fi)=>{
+    const za=zones[a],zb=zones[b];
+    const ax=chipX+za.x+za.w/2,ay=chipY+za.y+za.h/2;
+    const bx=chipX+zb.x+zb.w/2,by=chipY+zb.y+zb.h/2;
+    
+    ctx.strokeStyle='#334';ctx.lineWidth=1;ctx.setLineDash([3,3]);
+    ctx.beginPath();ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.stroke();
+    ctx.setLineDash([]);
+    
+    // Flow particle
+    const ft=(hwTime*0.5+fi*0.2)%1;
+    const fx=ax+(bx-ax)*ft;
+    const fy=ay+(by-ay)*ft;
+    ctx.fillStyle='#7eb8ff';ctx.shadowColor='#7eb8ff';ctx.shadowBlur=6;
+    ctx.beginPath();ctx.arc(fx,fy,2,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;
+  });
+  
+  // Quantization info
+  const quantText='QUANT: INT4 → FP8 → BF16';
+  ctx.fillStyle='#f84';ctx.font='10px Courier New';ctx.textAlign='center';
+  ctx.fillText(quantText,cx,chipY+chipH+30);
+  
+  // Memory pressure
+  const memPress=rng()*.4+.3;
+  const memBarW=Math.min(200,W*0.4);
+  const memBarH=12;
+  const memBarX=cx-memBarW/2,memBarY=chipY+chipH+55;
+  
+  ctx.fillStyle='#333';
+  ctx.fillRect(memBarX,memBarY,memBarW,memBarH);
+  const memColor=memPress>.7?'#f84':memPress>.4?'#fa4':'#4a4';
+  ctx.fillStyle=memColor;
+  ctx.fillRect(memBarX,memBarY,memBarW*memPress,memBarH);
+  ctx.fillStyle='#888';ctx.font='9px Courier New';ctx.textAlign='left';
+  ctx.fillText(`MEMORY: ${(memPress*16).toFixed(1)}GB / 16GB`,memBarX-40,memBarY+10);
+  
+  // Power meter
+  const pwr=rng()*.3+.5;
+  const pwrText=`POWER: ${(pwr*45).toFixed(1)}W`;
+  ctx.fillStyle=pwr>.6?'#f84':'#4ae';ctx.textAlign='center';
+  ctx.fillText(pwrText,cx,memBarY+35);
+  
+  // Model weights animation
+  for(let i=0;i<5;i++){
+    const wt=rngRange(0,Math.PI*2);
+    const wr=20+i*8;
+    const wx=cx+Math.cos(wt+hwTime)*wr;
+    const wy=cy+Math.sin(wt+hwTime)*wr*0.6;
+    ctx.fillStyle='#7eb8ff22';
+    ctx.beginPath();ctx.arc(wx,wy,1.5,0,Math.PI*2);ctx.fill();
+  }
+}
+
+// ============ MODE 3: SKILL TREE ============
+const SKILL_ROOTS=[
+  {name:'BROWSING',color:'#f84',children:['DOM Query','Screenshot','Click/Type','Scroll','Fetch']},
+  {name:'CODING',color:'#4af',children:['Edit File','Run Cmd','Search','Lint','Deploy']},
+  {name:'MEMORY',color:'#4fa',children:['Short-term','Long-term','Vector DB','Summarize','Retrieval']},
+  {name:'HOME',color:'#fa4',children:['Light Control','Thermostat','Security','Music','Notifications']},
+  {name:'IMAGE',color:'#a8f',children:['Generate','Edit','Crop','Upscale','Style Transfer']},
+];
+let skillTime=0;
+function drawSkillTree(t){
+  skillTime=t*0.001;
+  ctx.fillStyle='#080810';ctx.fillRect(0,0,W,H);
+  
+  const cx=W/2,cy=H/2-30;
+  const levels=3;
+  const layerH=H/(levels+1);
+  
+  // Root node
+  ctx.fillStyle='#7eb8ff';ctx.shadowColor='#7eb8ff';ctx.shadowBlur=15;
+  ctx.beginPath();ctx.arc(cx,cy+20,20,0,Math.PI*2);ctx.fill();
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#000';ctx.font='8px Courier New';ctx.textAlign='center';
+  ctx.fillText('MUSE',cx,cy+23);
+  ctx.fillStyle='#7eb8ff';ctx.font='9px Courier New';
+  ctx.fillText('GLIMMER',cx,cy-5);
+  
+  // Draw layers
+  SKILL_ROOTS.forEach((root,ri)=>{
+    const rootY=cy+60+ri*layerH*0.75;
+    const rootX=cx+Math.cos(ri/SKILL_ROOTS.length*Math.PI*2)*W*0.3;
+    
+    // Root circle
+    ctx.fillStyle=root.color+'33';
+    ctx.beginPath();ctx.arc(rootX,rootY,28,0,Math.PI*2);ctx.fill();
+    ctx.strokeStyle=root.color;ctx.lineWidth=1.5;
+    ctx.beginPath();ctx.arc(rootX,rootY,28,0,Math.PI*2);ctx.stroke();
+    ctx.fillStyle=root.color;ctx.font='9px Courier New';ctx.textAlign='center';
+    ctx.fillText(root.name,rootX,rootY+3);
+    
+    // Connection from center
+    ctx.strokeStyle=root.color+'44';ctx.lineWidth=1;
+    ctx.beginPath();ctx.moveTo(cx,cy+40);
+    ctx.quadraticCurveTo(cx,rootY,rootX,rootY);ctx.stroke();
+    
+    // Children
+    root.children.forEach((child,ci)=>{
+      const childX=rootX+(ci-(root.children.length-1)/2)*65;
+      const childY=rootY+50;
+      const active=rng()>.3;
+      
+      // Connection
+      ctx.strokeStyle=root.color+'33';ctx.lineWidth=0.5;
+      ctx.beginPath();ctx.moveTo(rootX,rootY+28);ctx.lineTo(childX,childY-10);ctx.stroke();
+      
+      // Child circle
+      if(active){
+        ctx.fillStyle=root.color+'22';
+        ctx.shadowColor=root.color;ctx.shadowBlur=6;
+      }
+      ctx.beginPath();ctx.arc(childX,childY,8,0,Math.PI*2);ctx.fill();
+      ctx.strokeStyle=active?root.color:'#222';ctx.lineWidth=active?1:0.5;
+      ctx.beginPath();ctx.arc(childX,childY,8,0,Math.PI*2);ctx.stroke();
+      ctx.shadowBlur=0;
+      
+      // Label
+      ctx.fillStyle=active?root.color+'aa':'#444';ctx.font='7px Courier New';ctx.textAlign='center';
+      ctx.fillText(child,childX,childY+18);
+      
+      // Animated particles on child nodes
+      if(active&&rng()>.5){
+        const pt=(skillTime*2+ci*0.5)%1;
+        const ppx=childX+Math.cos(pt*Math.PI*2)*12;
+        const ppy=childY+Math.sin(pt*Math.PI*2)*12;
+        ctx.fillStyle=root.color+'66';
+        ctx.beginPath();ctx.arc(ppx,ppy,1,0,Math.PI*2);ctx.fill();
+      }
+    });
+  });
+  
+  // Legend
+  ctx.fillStyle='#444';ctx.font='9px Courier New';ctx.textAlign='center';
+  ctx.fillText('● Active    ○ Inactive    Lines show tool dependencies',cx,H-15);
+}
+
+// ============ MODE 4: CLOUD vs EDGE ============
+function drawCloudEdge(t){
+  const halfW=W/2;
+  ctx.fillStyle='#080810';ctx.fillRect(0,0,W,H);
+  
+  const mid=halfW;
+  // Divider
+  ctx.strokeStyle='#2a2a4a';ctx.lineWidth=2;
+  ctx.setLineDash([5,5]);
+  ctx.beginPath();ctx.moveTo(mid,0);ctx.lineTo(mid,H);ctx.stroke();
+  ctx.setLineDash([]);
+  
+  ctx.fillStyle='#555';ctx.font='10px Courier New';ctx.textAlign='center';
+  ctx.fillText('CLOUD vs EDGE — MUSE GLIMMER LOCAL INFERENCE',mid,15);
+  
+  // Cloud side
+  ctx.fillStyle='#334';ctx.font='11px Courier New';ctx.textAlign='center';
+  ctx.fillText('☁  CLOUD',mid-100,40);
+  const cloudItems=[
+    {label:'OpenAI gpt-4o',val:45,color:'#4ae'},
+    {label:'Anthropic Claude',val:52,color:'#a8f'},
+    {label:'Google Gemini',val:38,color:'#fa4'},
+    {label:'AWS Bedrock',val:60,color:'#4a4'},
+  ];
+  cloudItems.forEach((item,i)=>{
+    const y=60+i*25;
+    ctx.fillStyle='#333';ctx.fillRect(mid-180,y,160,18);
+    ctx.fillStyle=item.color;ctx.fillRect(mid-180,y,160*item.val/100,18);
+    ctx.fillStyle='#888';ctx.font='9px Courier New';ctx.textAlign='left';
+    ctx.fillText(item.label,mid-175,y+13);
+    ctx.textAlign='right';
+    ctx.fillStyle=item.color;
+    ctx.fillText(`${item.val}ms`,mid-25,y+13);
+    ctx.textAlign='center';
+  });
+  
+  // Edge side
+  ctx.fillStyle='#4a6aff';ctx.font='11px Courier New';ctx.textAlign='center';
+  ctx.fillText('⚡  EDGE (MUSE GLIMMER)',mid+100,40);
+  
+  const edgeItems=[
+    {label:'Muse Glimmer 3B INT4',val:12,color:'#7eb8ff'},
+    {label:'Muse Glimmer 7B FP8',val:24,color:'#4ae'},
+    {label:'Needle2 14MB',val:5,color:'#4fa'},
+    {label:'Local Llama 8B',val:18,color:'#a8f'},
+  ];
+  edgeItems.forEach((item,i)=>{
+    const y=60+i*25;
+    ctx.fillStyle='#333';ctx.fillRect(mid+20,y,160,18);
+    ctx.fillStyle=item.color;ctx.fillRect(mid+20,y,160*item.val/100,18);
+    ctx.fillStyle='#888';ctx.font='9px Courier New';ctx.textAlign='left';
+    ctx.fillText(item.label,mid+25,y+13);
+    ctx.textAlign='right';
+    ctx.fillStyle=item.color;
+    ctx.fillText(`${item.val}ms`,mid+175,y+13);
+    ctx.textAlign='center';
+  });
+  
+  // Comparison radar chart in center-bottom
+  const rcx=mid,rcy=H/2+60;
+  const rr=80;
+  const metrics=['Speed','Cost','Privacy','Offline','Bandwidth','Latency'];
+  const metricLabels=['SPEED','COST','PRIVACY','OFFLINE','BW','LATENCY'];
+  
+  // Radar background
+  for(let ring=1;ring<=4;ring++){
+    ctx.strokeStyle='#1a1a2e';ctx.lineWidth=0.5;
+    ctx.beginPath();
+    for(let i=0;i<=6;i++){
+      const a=i/6*Math.PI*2-Math.PI/2;
+      const r=rr*ring/4;
+      const rx=rcx+Math.cos(a)*r,ry=rcy+Math.sin(a)*r;
+      i===0?ctx.moveTo(rx,ry):ctx.lineTo(rx,ry);
+    }
+    ctx.closePath();ctx.stroke();
+  }
+  
+  // Axis lines
+  for(let i=0;i<6;i++){
+    const a=i/6*Math.PI*2-Math.PI/2;
+    ctx.strokeStyle='#2a2a4a';ctx.lineWidth=0.5;
+    ctx.beginPath();ctx.moveTo(rcx,rcy);
+    ctx.lineTo(rcx+Math.cos(a)*rr,rcy+Math.sin(a)*rr);
+    ctx.stroke();
+    
+    ctx.fillStyle='#666';ctx.font='8px Courier New';ctx.textAlign='center';
+    ctx.fillText(metricLabels[i],rcx+Math.cos(a)*(rr+15),rcy+Math.sin(a)*(rr+15));
+  }
+  
+  // Cloud radar (blue)
+  const cloudVals=[0.3,0.6,0.4,0.2,0.5,0.4];
+  ctx.fillStyle='#4ae22';
+  ctx.beginPath();
+  cloudVals.forEach((v,i)=>{
+    const a=i/6*Math.PI*2-Math.PI/2;
+    const r=rr*v;
+    const rx=rcx+Math.cos(a)*r,ry=rcy+Math.sin(a)*r;
+    i===0?ctx.moveTo(rx,ry):ctx.lineTo(rx,ry);
+  });
+  ctx.closePath();ctx.fill();
+  
+  // Edge radar (green)
+  const edgeVals=[0.95,0.85,0.95,0.98,0.9,0.95];
+  ctx.fillStyle='#4ae22';
+  ctx.beginPath();
+  edgeVals.forEach((v,i)=>{
+    const a=i/6*Math.PI*2-Math.PI/2;
+    const r=rr*v;
+    const rx=rcx+Math.cos(a)*r,ry=rcy+Math.sin(a)*r;
+    i===0?ctx.moveTo(rx,ry):ctx.lineTo(rx,ry);
+  });
+  ctx.closePath();ctx.fillStyle='#4a8';ctx.fill();
+  ctx.strokeStyle='#4ae';ctx.lineWidth=1;ctx.stroke();
+  
+  // Cloud points
+  cloudVals.forEach((v,i)=>{
+    const a=i/6*Math.PI*2-Math.PI/2;
+    const r=rr*v;
+    ctx.fillStyle='#4ae';ctx.beginPath();
+    ctx.arc(rcx+Math.cos(a)*r,rcy+Math.sin(a)*r,3,0,Math.PI*2);ctx.fill();
+  });
+  
+  // Edge points
+  edgeVals.forEach((v,i)=>{
+    const a=i/6*Math.PI*2-Math.PI/2;
+    const r=rr*v;
+    ctx.fillStyle='#4ae';ctx.shadowColor='#4ae';ctx.shadowBlur=4;
+    ctx.beginPath();
+    ctx.arc(rcx+Math.cos(a)*r,rcy+Math.sin(a)*r,4,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;
+  });
+  
+  // Legend
+  ctx.fillStyle='#4ae';ctx.font='8px Courier New';ctx.textAlign='left';
+  ctx.fillText('☁ Cloud',rcx-rr-50,rcy+rr+30);
+  ctx.fillStyle='#4a8';ctx.fillText('⚡ Edge',rcx+rr-50,rcy+rr+30);
+  
+  // Waterfall animation particles
+  const wfT=(t*0.0003)%1;
+  for(let i=0;i<8;i++){
+    const wt=(wfT+i*0.125)%1;
+    const wpx=mid-200+wt*400;
+    const wpy=H/2-100+Math.sin(wt*Math.PI*4+i)*10;
+    ctx.fillStyle='#7eb8ff44';
+    ctx.beginPath();ctx.arc(wpx,wpy,1.5,0,Math.PI*2);ctx.fill();
+  }
+}
+
+// ============ HUD UPDATE ============
+function updateHUD(){
+  const agCount=rng()>.7?0:1;
+  document.getElementById('s-agents').textContent=5+Math.floor(rng()*3)+agCount;
+  document.getElementById('s-tools').textContent=12+Math.floor(rng()*5);
+  document.getElementById('s-lat').textContent=Math.floor(rng()*5+2)+'.'+(rng()*9|0);
+  document.getElementById('s-mem').textContent=(rng()*2+8).toFixed(1);
+  document.getElementById('s-pwr').textContent=(rng()*15+12).toFixed(1);
+}
+
+// ============ MAIN LOOP ============
+let lastTime=0;
+initGraph();
+addLog('Muse Glimmer Local Agent Command Center initialized','ok');
+addLog('Edge model loaded: 3B params, INT4 quantized');
+addLog('Connected to local NPU cluster');
+
+function loop(ts){
+  const dt=Math.min(ts-lastTime,50);
+  lastTime=ts;
+  
+  // Update HUD periodically
+  if(Math.floor(ts/500)!==Math.floor((ts-dt)/500)){
+    updateHUD();
+  }
+  
+  ctx.clearRect(0,0,W,H);
+  
+  switch(mode){
+    case 0:
+      updateGraph(dt*0.01);
+      drawGraph();
+      break;
+    case 1:
+      drawEdgeCompute(ts);
+      break;
+    case 2:
+      drawSkillTree(ts);
+      break;
+    case 3:
+      drawCloudEdge(ts);
+      break;
+  }
+  
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
